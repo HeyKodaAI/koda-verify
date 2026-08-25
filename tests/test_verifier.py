@@ -87,11 +87,20 @@ class TestBuiltinCalendarVerification:
 class TestBuiltinFileVerification:
     """Test filesystem write verification."""
 
-    def test_verified_with_file_exists(self, verifier: TaskVerifier) -> None:
+    def test_verified_with_file_exists(self, verifier: TaskVerifier, tmp_path) -> None:
+        """The verifier checks the actual disk, not the reported result — so write a real file."""
+        real = tmp_path / "written.txt"
+        real.write_bytes(b"x" * 1024)
         task = verifier.create_task("filesystem:write_files", "filesystem")
-        outcome = verifier.verify(task, {"path": "/tmp/test.txt", "exists": True, "size": 1024})
+        outcome = verifier.verify(task, {"path": str(real), "exists": True, "size": 1024})
         assert outcome.verification.status == VerificationStatus.VERIFIED
         assert "1024 bytes" in outcome.verification.message
+
+    def test_reported_file_missing_on_disk_not_verified(self, verifier: TaskVerifier, tmp_path) -> None:
+        """A result that CLAIMS success for a file that is not on disk must not verify."""
+        task = verifier.create_task("filesystem:write_files", "filesystem")
+        outcome = verifier.verify(task, {"path": str(tmp_path / "never_written.txt"), "exists": True, "size": 1024})
+        assert outcome.verification.status != VerificationStatus.VERIFIED
 
     def test_failed_write(self, verifier: TaskVerifier) -> None:
         task = verifier.create_task("filesystem:write_files", "filesystem")

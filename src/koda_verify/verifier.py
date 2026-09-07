@@ -486,6 +486,13 @@ class TaskVerifier:
         # Actually check the filesystem
         try:
             if os.path.exists(file_path):
+                if not os.path.isfile(file_path):
+                    return VerificationResult(
+                        task_id=task.id, status=VerificationStatus.FAILED,
+                        method=VerificationMethod.FILE_CHECK,
+                        message="Expected a regular file, but output path is not a file",
+                        evidence={"path": file_path, "is_file": False},
+                    )
                 stat = os.stat(file_path)
                 actual_size = stat.st_size
                 mod_time = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
@@ -666,135 +673,54 @@ class TaskVerifier:
 
     @staticmethod
     def _verify_singing_audio(task: TaskRecord, raw_result: dict) -> VerificationResult:
-        """Verify that singing actually produced valid, audible audio.
+        """Validate complete PCM WAV data and non-silent samples.
 
-        This is Koda's honesty check for singing — she never claims to have
-        sung unless we can prove the audio exists and is real WAV data with
-        non-zero content. This prevents the lying-agent problem where Koda
-        says "Hope you enjoyed that!" when no audio was produced.
-
-        Checks:
-          1. audio_base64 exists and is non-empty
-          2. Decoded data has a valid RIFF/WAV header
-          3. Audio data section is non-trivial (>1KB, not all zeros)
-          4. If a file path was given, verify it exists on disk too
+        This proves decodable, non-silent audio, not artistic quality or singing.
         """
         import base64
+        import io
+        import math
         import os
+        import wave
 
-        audio_b64 = raw_result.get("audio_base64")
-        audio_path = raw_result.get("audio_path")
-        singing_produced = raw_result.get("singing_audio_produced", False)
-        error_detail = raw_result.get("error_detail")
+        def result(status, message, **evidence):
+            return VerificationResult(task_id=task.id, status=status,
+                                      method=VerificationMethod.CONTENT_MATCH,
+                                      message=message, evidence=evidence)
 
-        # If the handler itself reported failure
-        if error_detail:
-            return VerificationResult(
-                task_id=task.id,
-                status=VerificationStatus.FAILED,
-                method=VerificationMethod.CONTENT_MATCH,
-                message=f"Singing engine reported error: {error_detail}",
-                evidence={"error_detail": error_detail},
-            )
-
-        if not singing_produced:
-            return VerificationResult(
-                task_id=task.id,
-                status=VerificationStatus.FAILED,
-                method=VerificationMethod.CONTENT_MATCH,
-                message="Singing handler did not report audio production",
-                evidence={"singing_audio_produced": False},
-            )
-
-        # --- Check 1: audio_base64 exists and is non-empty ---
-        if not audio_b64 or not isinstance(audio_b64, str) or len(audio_b64) < 100:
-            # Even if singing_produced is True, if there's no base64 data,
-            # we can't confirm the audio is deliverable
-            if audio_path and os.path.exists(audio_path):
-                # File exists on disk but base64 wasn't generated — partial success
-                file_size = os.path.getsize(audio_path)
-                return VerificationResult(
-                    task_id=task.id,
-                    status=VerificationStatus.PARTIALLY_COMPLETE,
-                    method=VerificationMethod.CONTENT_MATCH,
-                    message=f"WAV file exists on disk ({file_size} bytes) but no base64 data for delivery",
-                    evidence={
-                        "audio_path": audio_path,
-                        "file_exists": True,
-                        "file_size": file_size,
-                        "has_base64": False,
-                    },
-                )
-            return VerificationResult(
-                task_id=task.id,
-                status=VerificationStatus.FAILED,
-                method=VerificationMethod.CONTENT_MATCH,
-                message="No audio data produced — singing claimed success but audio_base64 is missing",
-                evidence={"has_base64": False, "has_file": bool(audio_path)},
-            )
-
-        # --- Check 2: Valid WAV header (RIFF...WAVE) ---
+        if raw_result.get("error_detail") or not raw_result.get("singing_audio_produced"):
+            return result(VerificationStatus.FAILED, "Audio production was not successful")
+        data = raw_result.get("audio_base64")
+        if not isinstance(data, str) or not data:
+            return result(VerificationStatus.UNVERIFIABLE, "No audio data available for verification")
         try:
-            raw_bytes = base64.b64decode(audio_b64[:200])  # Just check the header
-        except Exception as e:
-            return VerificationResult(
-                task_id=task.id,
-                status=VerificationStatus.FAILED,
-                method=VerificationMethod.CONTENT_MATCH,
-                message=f"audio_base64 is not valid base64: {e}",
-                evidence={"decode_error": str(e)},
-            )
-
-        if len(raw_bytes) < 44:
-            return VerificationResult(
-                task_id=task.id,
-                status=VerificationStatus.FAILED,
-                method=VerificationMethod.CONTENT_MATCH,
-                message="Audio data too small to be a valid WAV file",
-                evidence={"header_size": len(raw_bytes)},
-            )
-
-        # WAV files start with "RIFF" and contain "WAVE" at bytes 8-11
-        has_riff = raw_bytes[:4] == b"RIFF"
-        has_wave = raw_bytes[8:12] == b"WAVE"
-        if not (has_riff and has_wave):
-            return VerificationResult(
-                task_id=task.id,
-                status=VerificationStatus.FAILED,
-                method=VerificationMethod.CONTENT_MATCH,
-                message="Audio data does not have a valid WAV header (missing RIFF/WAVE markers)",
-                evidence={"has_riff": has_riff, "has_wave": has_wave},
-            )
-
-        # --- Check 3: Non-trivial audio content ---
-        total_b64_len = len(audio_b64)
-        # base64 encodes 3 bytes into 4 chars, so approximate raw size
-        approx_raw_size = (total_b64_len * 3) // 4
-
-        if approx_raw_size < 1024:
-            return VerificationResult(
-                task_id=task.id,
-                status=VerificationStatus.PARTIALLY_COMPLETE,
-                method=VerificationMethod.CONTENT_MATCH,
-                message=f"Audio data is suspiciously small ({approx_raw_size} bytes) — may be silent",
-                evidence={"approx_size_bytes": approx_raw_size, "min_expected": 1024},
-            )
-
-        # --- All checks passed ---
-        evidence = {
-            "has_base64": True,
-            "approx_size_bytes": approx_raw_size,
-            "valid_wav_header": True,
-            "singing_audio_produced": True,
-        }
-        if audio_path:
-            evidence["audio_path"] = audio_path
-            evidence["file_exists"] = os.path.exists(audio_path)
-
-        return VerificationResult(
-            task_id=task.id,
-            status=VerificationStatus.VERIFIED,
-            method=VerificationMethod.CONTENT_MATCH,
-            message=f"Singing audio verified: valid WAV, {approx_raw_size} bytes, ready for delivery",
-            evidence=evidence,
-        )
+            decoded = base64.b64decode(data, validate=True)
+            with wave.open(io.BytesIO(decoded), "rb") as wav:
+                width = wav.getsampwidth()
+                channels = wav.getnchannels()
+                count = wav.getnframes()
+                rate = wav.getframerate()
+                if wav.getcomptype() != "NONE" or width not in (1, 2, 3, 4):
+                    return result(VerificationStatus.UNVERIFIABLE, "Unsupported WAV sample format")
+                frames = wav.readframes(count)
+            if count <= 0 or rate <= 0 or channels <= 0 or len(frames) != count * channels * width:
+                return result(VerificationStatus.FAILED, "WAV sample data is empty or truncated")
+            scale = 128 if width == 1 else 1 << (width * 8 - 1)
+            energy = 0.0
+            for offset in range(0, len(frames), width):
+                sample = (frames[offset] - 128 if width == 1 else
+                          int.from_bytes(frames[offset:offset + width], "little", signed=True))
+                energy += (sample / scale) ** 2
+            rms = math.sqrt(energy / (count * channels))
+            if rms <= 0.0001:
+                return result(VerificationStatus.FAILED, "Audio is silent or below the audibility threshold",
+                              rms=rms, duration_seconds=count / rate)
+        except Exception:
+            return result(VerificationStatus.FAILED, "Audio is not a complete, decodable PCM WAV")
+        path = raw_result.get("audio_path")
+        if path and not os.path.isfile(path):
+            return result(VerificationStatus.PARTIALLY_COMPLETE,
+                          "Audio data is valid but the reported file is missing", audio_path=path)
+        return result(VerificationStatus.VERIFIED, "Decoded non-silent WAV audio verified",
+                      valid_wav_header=True, size_bytes=len(decoded), rms=rms,
+                      duration_seconds=count / rate)

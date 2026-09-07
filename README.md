@@ -20,6 +20,10 @@ It is framework-agnostic: a plain Python library plus an optional FastAPI router
 - **SQLite audit trail** — `VerificationStorage` persists every task and verification result, with stats for a dashboard.
 - **FastAPI routes** — a ready-made read/inspect API plus manual user confirmation.
 
+## Review fixes (0.1.1)
+
+See [CHANGELOG.md](CHANGELOG.md) for fixes, compatibility changes and upgrade guidance.
+
 ## Install
 
 Not yet on PyPI. Requires Python 3.11+.
@@ -109,7 +113,7 @@ pip install -e . pytest pytest-asyncio
 pytest
 ```
 
-45 tests.
+54 tests.
 
 ## License
 

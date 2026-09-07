@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "koda-verify"
-version = "0.1.0"
+version = "0.1.1"
 description = "The Honesty Engine — independent post-action verification for AI agents; never report success you can't prove"
 readme = "README.md"
 requires-python = ">=3.11"
